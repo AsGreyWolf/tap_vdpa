@@ -1,0 +1,8 @@
+*.ko
+*.mod
+*.mod.c
+*.o
+*.cmd
+.ccls-cache/
+Module.symvers
+modules.order
