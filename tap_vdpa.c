@@ -38,7 +38,7 @@
 #error "tap_vdpa requires CONFIG_TUN=m or y"
 #endif
 
-#define TAP_VDPA_VERSION		"0.3.1"
+#define TAP_VDPA_VERSION		"0.3.2"
 #define TAP_VDPA_MAX_PAIRS		16U
 #define TAP_VDPA_DEFAULT_PAIRS		4U
 #define TAP_VDPA_BATCH			64U
@@ -128,6 +128,24 @@ static void tap_vdpa_notify(struct vdpasim_virtqueue *vq)
 	local_bh_disable();
 	if (vringh_need_notify_iotlb(&vq->vring) > 0)
 		vringh_notify(&vq->vring);
+	local_bh_enable();
+}
+
+static void tap_vdpa_tap_rx_add(struct tap_vdpa *tvdpa, unsigned int len)
+{
+	if (unlikely(!tvdpa->tap->tstats))
+		return;
+	local_bh_disable();
+	dev_sw_netstats_rx_add(tvdpa->tap, len);
+	local_bh_enable();
+}
+
+static void tap_vdpa_tap_tx_add(struct tap_vdpa *tvdpa, unsigned int len)
+{
+	if (unlikely(!tvdpa->tap->tstats))
+		return;
+	local_bh_disable();
+	dev_sw_netstats_tx_add(tvdpa->tap, 1, len);
 	local_bh_enable();
 }
 
@@ -247,6 +265,7 @@ static int tap_vdpa_tx_one(struct tap_vdpa *tvdpa, u16 pair_index,
 	skb->protocol = eth_type_trans(skb, tvdpa->tap);
 	atomic64_inc(&stats->packets);
 	atomic64_add(frame_len, &stats->bytes);
+	tap_vdpa_tap_rx_add(tvdpa, frame_len);
 	list_add_tail(&skb->list, rx_list);
 	tap_vdpa_complete(vq, 0);
 	*completed = true;
@@ -344,6 +363,7 @@ static int tap_vdpa_rx_one(struct tap_vdpa *tvdpa, u16 pair_index,
 		goto write_error;
 	atomic64_inc(&stats->packets);
 	atomic64_add(frame_len, &stats->bytes);
+	tap_vdpa_tap_tx_add(tvdpa, frame_len);
 	tap_vdpa_complete(vq, write);
 	*completed = true;
 	kfree_skb(skb);

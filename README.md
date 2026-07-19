@@ -43,8 +43,8 @@ For DKMS:
 
 ```sh
 sudo dkms add .
-sudo dkms build tap-vdpa/0.3.1
-sudo dkms install tap-vdpa/0.3.1
+sudo dkms build tap-vdpa/0.3.2
+sudo dkms install tap-vdpa/0.3.2
 ```
 
 The helper is a normal userspace binary and is not installed by DKMS. Run it
@@ -126,6 +126,8 @@ are copied directly into guest-posted RX descriptors. Nonlinear TAP SKBs retain
 the staging-buffer fallback and therefore require an additional copy. True TX
 zero-copy would require pinning guest pages into SKB fragments and tying their
 lifetime to used-ring completion; stacking `vhost_net` does not provide that.
+Successful direct-ring transfers are also added to the TAP software statistics,
+so `ip -s link show` and vDPA per-queue statistics can both be used.
 
 ## Current limitations
 
@@ -135,7 +137,10 @@ lifetime to used-ring completion; stacking `vhost_net` does not provide that.
 - XDP-tagged entries found in the TUN transmit ring are dropped.
 - The existing netdevice is selected by name and checked as Ethernet; the
   attached queue fds are validated through `tun_get_socket()`.
+- Multiqueue TAP attachment is cooperative rather than exclusive. Another
+  process with permission to attach to the TAP can receive or inject traffic;
+  keep the persistent TAP root-owned and do not share its queue fds.
 - The TAP lives in the initial network namespace.
 
-Version 0.3.1 builds against `7.1.3-arch2-2`. The unprivileged build is tested;
+Version 0.3.2 builds against `7.1.3-arch2-2`. The unprivileged build is tested;
 runtime loading and QEMU validation require root and are described above.
