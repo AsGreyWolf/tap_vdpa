@@ -6,3 +6,4 @@
 .ccls-cache/
 Module.symvers
 modules.order
+tap-vdpa-attach
