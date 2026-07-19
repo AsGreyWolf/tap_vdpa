@@ -38,7 +38,7 @@
 #error "tap_vdpa requires CONFIG_TUN=m or y"
 #endif
 
-#define TAP_VDPA_VERSION		"0.3.0"
+#define TAP_VDPA_VERSION		"0.3.1"
 #define TAP_VDPA_MAX_PAIRS		16U
 #define TAP_VDPA_DEFAULT_PAIRS		4U
 #define TAP_VDPA_BATCH			64U
@@ -181,35 +181,33 @@ static void tap_vdpa_poll_stop(struct tap_vdpa_pair *pair)
 	pair->poll.active = false;
 }
 
-static int tap_vdpa_skb_frame(const struct sk_buff *skb, void *dst,
-			      size_t capacity)
+static int tap_vdpa_skb_layout(const struct sk_buff *skb,
+			       const unsigned char **mac, size_t *mac_len)
 {
-	const unsigned char *mac = NULL;
-	size_t mac_len = 0, frame_len;
+	size_t frame_len;
 
+	*mac = NULL;
+	*mac_len = 0;
 	if (skb_mac_header_was_set(skb) && skb_mac_header(skb) < skb->data) {
-		mac = skb_mac_header(skb);
-		mac_len = skb->data - mac;
-		if (mac_len > VLAN_ETH_HLEN)
+		*mac = skb_mac_header(skb);
+		*mac_len = skb->data - *mac;
+		if (*mac_len > VLAN_ETH_HLEN)
 			return -EINVAL;
 	}
-	frame_len = mac_len + skb->len;
-	if (frame_len > capacity)
+	frame_len = *mac_len + skb->len;
+	if (frame_len > TAP_VDPA_MAX_FRAME)
 		return -EMSGSIZE;
-	if (mac_len)
-		memcpy(dst, mac, mac_len);
-	if (skb_copy_bits(skb, 0, dst + mac_len, skb->len))
-		return -EFAULT;
 	return frame_len;
 }
 
 static int tap_vdpa_tx_one(struct tap_vdpa *tvdpa, u16 pair_index,
-			   bool *completed)
+			   struct list_head *rx_list, bool *completed)
 {
 	struct vdpasim *sim = &tvdpa->sim;
 	u16 index = pair_index * 2U + 1U;
 	struct vdpasim_virtqueue *vq = &sim->vqs[index];
 	struct tap_vdpa_vq_stats *stats = &tvdpa->stats[index];
+	struct virtio_net_hdr_v1 hdr;
 	struct sk_buff *skb;
 	size_t hdr_len = tap_vdpa_hdr_len(sim), desc_len, frame_len;
 	ssize_t read;
@@ -225,26 +223,31 @@ static int tap_vdpa_tx_one(struct tap_vdpa *tvdpa, u16 pair_index,
 		     !netif_device_present(tvdpa->tap) ||
 		     desc_len <= hdr_len || desc_len > TAP_VDPA_MAX_FRAME))
 		goto drop;
-	read = vringh_iov_pull_iotlb(&vq->vring, &vq->out_iov,
-				     tvdpa->buffer, desc_len);
-	if (unlikely(read != desc_len))
-		goto drop;
 	frame_len = desc_len - hdr_len;
 	if (unlikely(frame_len < ETH_HLEN ||
 		     frame_len > tvdpa->tap->mtu + ETH_HLEN + VLAN_HLEN))
+		goto drop;
+	read = vringh_iov_pull_iotlb(&vq->vring, &vq->out_iov,
+				     &hdr, hdr_len);
+	if (unlikely(read != hdr_len))
 		goto drop;
 	skb = alloc_skb(frame_len + NET_IP_ALIGN, GFP_ATOMIC);
 	if (unlikely(!skb))
 		goto drop;
 	skb_reserve(skb, NET_IP_ALIGN);
-	skb_put_data(skb, tvdpa->buffer + hdr_len, frame_len);
+	read = vringh_iov_pull_iotlb(&vq->vring, &vq->out_iov,
+				     skb_put(skb, frame_len), frame_len);
+	if (unlikely(read != frame_len)) {
+		kfree_skb(skb);
+		goto drop;
+	}
 	skb->dev = tvdpa->tap;
 	skb->queue_mapping = pair_index;
 	skb->ip_summed = CHECKSUM_NONE;
 	skb->protocol = eth_type_trans(skb, tvdpa->tap);
 	atomic64_inc(&stats->packets);
 	atomic64_add(frame_len, &stats->bytes);
-	netif_rx(skb);
+	list_add_tail(&skb->list, rx_list);
 	tap_vdpa_complete(vq, 0);
 	*completed = true;
 	return 1;
@@ -263,10 +266,11 @@ static int tap_vdpa_rx_one(struct tap_vdpa *tvdpa, u16 pair_index,
 	u16 index = pair_index * 2U;
 	struct vdpasim_virtqueue *vq = &sim->vqs[index];
 	struct tap_vdpa_vq_stats *stats = &tvdpa->stats[index];
-	struct virtio_net_hdr_v1 *hdr = tvdpa->buffer;
+	struct virtio_net_hdr_v1 hdr = {};
+	const unsigned char *mac;
 	struct sk_buff *skb;
-	size_t hdr_len = tap_vdpa_hdr_len(sim), writable;
-	ssize_t write;
+	size_t hdr_len = tap_vdpa_hdr_len(sim), writable, mac_len, used = 0;
+	ssize_t write, n;
 	int ret, frame_len;
 
 	*completed = false;
@@ -288,13 +292,12 @@ static int tap_vdpa_rx_one(struct tap_vdpa *tvdpa, u16 pair_index,
 		return ret;
 	skb = pair->pending;
 	pair->pending = NULL;
-	memset(hdr, 0, sizeof(*hdr));
 	if (sim->features & BIT_ULL(VIRTIO_NET_F_MRG_RXBUF))
-		hdr->num_buffers = tap_vdpa_cpu_to_virtio16(sim, 1);
-	frame_len = tap_vdpa_skb_frame(skb, tvdpa->buffer + hdr_len,
-				       TAP_VDPA_MAX_FRAME - hdr_len);
+		hdr.num_buffers = tap_vdpa_cpu_to_virtio16(sim, 1);
+	frame_len = tap_vdpa_skb_layout(skb, &mac, &mac_len);
 	writable = vringh_kiov_length(&vq->in_iov);
 	if (unlikely(frame_len < ETH_HLEN ||
+		     frame_len > TAP_VDPA_MAX_FRAME - hdr_len ||
 		     frame_len > tvdpa->tap->mtu + ETH_HLEN + VLAN_HLEN ||
 		     writable < hdr_len + frame_len)) {
 		atomic64_inc(&stats->drops);
@@ -303,18 +306,52 @@ static int tap_vdpa_rx_one(struct tap_vdpa *tvdpa, u16 pair_index,
 		kfree_skb(skb);
 		return 1;
 	}
-	write = vringh_iov_push_iotlb(&vq->vring, &vq->in_iov,
-				      tvdpa->buffer, hdr_len + frame_len);
-	if (unlikely(write != hdr_len + frame_len)) {
-		atomic64_inc(&stats->drops);
-		tap_vdpa_complete(vq, 0);
-		*completed = true;
-		kfree_skb(skb);
-		return 1;
+
+	if (likely(!skb_is_nonlinear(skb))) {
+		n = vringh_iov_push_iotlb(&vq->vring, &vq->in_iov,
+					  &hdr, hdr_len);
+		if (unlikely(n != hdr_len))
+			goto write_error;
+		used += n;
+		if (mac_len) {
+			n = vringh_iov_push_iotlb(&vq->vring, &vq->in_iov,
+						  mac, mac_len);
+			if (unlikely(n != mac_len))
+				goto write_error;
+			used += n;
+		}
+		n = vringh_iov_push_iotlb(&vq->vring, &vq->in_iov,
+					  skb->data, skb->len);
+		if (unlikely(n != skb->len))
+			goto write_error;
+		used += n;
+		write = used;
+	} else {
+		memcpy(tvdpa->buffer, &hdr, hdr_len);
+		if (mac_len)
+			memcpy(tvdpa->buffer + hdr_len, mac, mac_len);
+		if (skb_copy_bits(skb, 0,
+				  tvdpa->buffer + hdr_len + mac_len,
+				  skb->len))
+			goto write_error;
+		write = vringh_iov_push_iotlb(&vq->vring, &vq->in_iov,
+					      tvdpa->buffer,
+					      hdr_len + frame_len);
+		if (unlikely(write != hdr_len + frame_len))
+			goto write_error;
 	}
+	if (unlikely(write != hdr_len + frame_len))
+		goto write_error;
 	atomic64_inc(&stats->packets);
 	atomic64_add(frame_len, &stats->bytes);
 	tap_vdpa_complete(vq, write);
+	*completed = true;
+	kfree_skb(skb);
+	return 1;
+
+write_error:
+	atomic64_inc(&stats->drops);
+	tap_vdpa_complete(vq, 0);
 	*completed = true;
 	kfree_skb(skb);
 	return 1;
@@ -384,7 +421,8 @@ reply:
 }
 
 static unsigned int tap_vdpa_run_data(struct tap_vdpa *tvdpa, u16 pair,
-				      bool receive)
+				      bool receive,
+				      struct list_head *rx_list)
 {
 	u16 index = pair * 2U + (receive ? 0U : 1U);
 	struct vdpasim_virtqueue *vq = &tvdpa->sim.vqs[index];
@@ -396,7 +434,7 @@ static unsigned int tap_vdpa_run_data(struct tap_vdpa *tvdpa, u16 pair,
 		return 0;
 	while (done < TAP_VDPA_BATCH) {
 		ret = receive ? tap_vdpa_rx_one(tvdpa, pair, &completed) :
-			tap_vdpa_tx_one(tvdpa, pair, &completed);
+			tap_vdpa_tx_one(tvdpa, pair, rx_list, &completed);
 		if (ret <= 0)
 			break;
 		done++;
@@ -432,6 +470,7 @@ static unsigned int tap_vdpa_run_ctrl(struct tap_vdpa *tvdpa)
 static void tap_vdpa_work(struct vdpasim *sim)
 {
 	struct tap_vdpa *tvdpa = sim_to_tap(sim);
+	LIST_HEAD(rx_list);
 	bool reschedule = false;
 	u16 pair;
 
@@ -439,15 +478,22 @@ static void tap_vdpa_work(struct vdpasim *sim)
 	if (!sim->running || !(sim->status & VIRTIO_CONFIG_S_DRIVER_OK))
 		goto unlock;
 	for (pair = 0; pair < tvdpa->active_pairs; pair++) {
-		if (tap_vdpa_run_data(tvdpa, pair, false) == TAP_VDPA_BATCH)
+		if (tap_vdpa_run_data(tvdpa, pair, false, &rx_list) ==
+		    TAP_VDPA_BATCH)
 			reschedule = true;
-		if (tap_vdpa_run_data(tvdpa, pair, true) == TAP_VDPA_BATCH)
+		if (tap_vdpa_run_data(tvdpa, pair, true, &rx_list) ==
+		    TAP_VDPA_BATCH)
 			reschedule = true;
 	}
 	if (tap_vdpa_run_ctrl(tvdpa) == TAP_VDPA_BATCH)
 		reschedule = true;
 unlock:
 	mutex_unlock(&sim->mutex);
+	if (!list_empty(&rx_list)) {
+		local_bh_disable();
+		netif_receive_skb_list(&rx_list);
+		local_bh_enable();
+	}
 	if (reschedule)
 		vdpasim_schedule_work(sim);
 }

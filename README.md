@@ -43,8 +43,8 @@ For DKMS:
 
 ```sh
 sudo dkms add .
-sudo dkms build tap-vdpa/0.3.0
-sudo dkms install tap-vdpa/0.3.0
+sudo dkms build tap-vdpa/0.3.1
+sudo dkms install tap-vdpa/0.3.1
 ```
 
 The helper is a normal userspace binary and is not installed by DKMS. Run it
@@ -119,11 +119,13 @@ control command chooses how many are active. Each pair needs a separate TAP fd,
 which the helper opens with `IFF_MULTI_QUEUE` and passes through
 `/dev/tap-vdpa-ctl`. The helper may exit because the module retains references.
 
-This implementation is batched but not zero-copy. TAP-to-guest must copy an
-SKB into guest-posted RX buffers. Guest-to-TAP currently copies descriptor data
-into a new SKB before `netif_rx()`. True TX zero-copy would require pinning guest
-pages into SKB fragments and a completion callback tied to the used ring; that
-is not available by stacking the existing `vhost_net` module.
+This implementation is batched but not zero-copy. Guest-to-TAP descriptor
+payloads are copied directly into their destination SKBs, then injected into
+the host stack as a list after the virtqueue lock is released. Linear TAP SKBs
+are copied directly into guest-posted RX descriptors. Nonlinear TAP SKBs retain
+the staging-buffer fallback and therefore require an additional copy. True TX
+zero-copy would require pinning guest pages into SKB fragments and tying their
+lifetime to used-ring completion; stacking `vhost_net` does not provide that.
 
 ## Current limitations
 
@@ -135,5 +137,5 @@ is not available by stacking the existing `vhost_net` module.
   attached queue fds are validated through `tun_get_socket()`.
 - The TAP lives in the initial network namespace.
 
-Version 0.3.0 builds against `7.1.3-arch2-2`. The unprivileged build is tested;
+Version 0.3.1 builds against `7.1.3-arch2-2`. The unprivileged build is tested;
 runtime loading and QEMU validation require root and are described above.
